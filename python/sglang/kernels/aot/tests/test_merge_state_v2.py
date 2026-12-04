@@ -287,5 +287,80 @@ def test_merge_attn_states(
         generate_markdown_table()
 
 
+@torch.inference_mode()
+def test_merge_state_v2_output_validation():
+    t, h, d = 4, 8, 128
+    kw = dict(dtype=torch.bfloat16, device="cuda")
+    fkw = dict(dtype=torch.float32, device="cuda")
+    v_a, v_b = torch.randn((t, h, d), **kw), torch.randn((t, h, d), **kw)
+    s_a, s_b = torch.zeros((t, h), **fkw), torch.zeros((t, h), **fkw)
+    v_out, s_out = torch.empty((t, h, d), **kw), torch.empty((t, h), **fkw)
+
+    # Non-contiguous v_merged / s_merged must raise without out-of-bounds writes
+    v_buf = torch.full((t, 16, d), 42.0, **kw)
+    with pytest.raises(RuntimeError, match="contiguous"):
+        merge_state_v2(v_a, s_a, v_b, s_b, v_buf[:, :h, :], s_out)
+    assert torch.all(v_buf[:, h:, :] == 42.0)
+
+    s_buf = torch.full((t, 16), 123.5, **fkw)
+    with pytest.raises(RuntimeError, match="contiguous"):
+        merge_state_v2(v_a, s_a, v_b, s_b, v_out, s_buf[:, :h])
+    assert torch.all(s_buf[:, h:] == 123.5)
+
+    # Shape, device, and dtype mismatches must raise
+    bad_cases = [
+        (v_a, s_a, v_b, s_b, torch.empty((t, 4, d), **kw), s_out),
+        (v_a, s_a, v_b, s_b, v_out, torch.empty((t, 4), **fkw)),
+        (v_a, s_a, v_b, s_b, torch.empty((t, h, d), dtype=torch.bfloat16), s_out),
+        (v_a, s_a, v_b.half(), s_b, v_out, s_out),
+        (v_a, s_a, v_b, s_b, v_out.half(), s_out),
+        (v_a, s_a, v_b, s_b, v_out, s_out.bfloat16()),
+    ]
+    for case in bad_cases:
+        with pytest.raises(RuntimeError):
+            merge_state_v2(*case)
+
+
+@pytest.mark.parametrize("shape", [(0, 8, 128), (4, 0, 128)])
+@torch.inference_mode()
+def test_merge_state_v2_empty_batch(shape):
+    t, h, d = shape
+    kw = dict(dtype=torch.bfloat16, device="cuda")
+    fkw = dict(dtype=torch.float32, device="cuda")
+    v_a, v_b = torch.empty((t, h, d), **kw), torch.empty((t, h, d), **kw)
+    s_a, s_b = torch.empty((t, h), **fkw), torch.empty((t, h), **fkw)
+    v_out, s_out = merge_state_v2(v_a, s_a, v_b, s_b)
+    assert v_out.shape == (t, h, d) and s_out.shape == (t, h)
+    assert (torch.ones(4, device="cuda") + 1).sum().item() == 8.0
+    with pytest.raises(RuntimeError):
+        merge_state_v2(v_a, s_a, v_b, s_b, torch.empty((t, h + 1, d), **kw), s_out)
+    z_v = torch.empty((t, h, 0), **kw)
+    with pytest.raises(RuntimeError):
+        merge_state_v2(z_v, s_a, z_v, s_b)
+
+
+@pytest.mark.parametrize("bad_arg", [0, 2, 4])
+@torch.inference_mode()
+def test_merge_state_v2_misaligned_pointer(bad_arg):
+    t, h, d = 2, 8, 128
+    kw = dict(dtype=torch.bfloat16, device="cuda")
+    fkw = dict(dtype=torch.float32, device="cuda")
+    raw = torch.randn(t * h * d + 1, **kw)
+    misaligned = raw[1:].view(t, h, d)
+    assert misaligned.is_contiguous() and misaligned.data_ptr() % 16 != 0
+    args = [
+        torch.randn((t, h, d), **kw),
+        torch.zeros((t, h), **fkw),
+        torch.randn((t, h, d), **kw),
+        torch.zeros((t, h), **fkw),
+        torch.empty((t, h, d), **kw),
+        torch.empty((t, h), **fkw),
+    ]
+    args[bad_arg] = misaligned
+    with pytest.raises(RuntimeError, match="16-byte aligned"):
+        merge_state_v2(*args)
+    assert (torch.ones(4, device="cuda") + 1).sum().item() == 8.0
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
