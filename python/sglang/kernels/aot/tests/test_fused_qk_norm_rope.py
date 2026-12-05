@@ -218,3 +218,77 @@ def test_fused_qk_norm_rope(
         rtol=5e-2,
         atol=1e-1,
     )
+
+
+def _run_fused_qk_norm_rope_case(qkv, head_dim, q_weight, k_weight, position_ids):
+    sgl_fused_qk_norm_rope(
+        qkv,
+        4,
+        1,
+        1,
+        head_dim,
+        1e-6,
+        q_weight,
+        k_weight,
+        10000.0,
+        True,
+        position_ids,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        head_dim,
+    )
+
+
+@pytest.mark.skipif(not _is_cuda, reason="Skipping CUDA/ROCm only tests.")
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+def test_fused_qk_norm_rope_empty_batch(head_dim):
+    qkv = torch.empty(0, 6 * head_dim, dtype=torch.bfloat16, device="cuda")
+    pos = torch.empty(0, dtype=torch.int32, device="cuda")
+    q_w = torch.ones(head_dim, dtype=torch.bfloat16, device="cuda")
+    k_w = torch.ones(head_dim, dtype=torch.bfloat16, device="cuda")
+
+    _run_fused_qk_norm_rope_case(qkv, head_dim, q_w, k_w, pos)
+    # Subsequent CUDA op must succeed without any sticky launch error.
+    torch.testing.assert_close(
+        (q_w + 1).cpu(), torch.full((head_dim,), 2.0, dtype=torch.bfloat16)
+    )
+
+
+@pytest.mark.skipif(not _is_cuda, reason="Skipping CUDA/ROCm only tests.")
+@pytest.mark.parametrize(
+    "head_dim,offset_elems",
+    [(64, 1), (128, 1), (128, 2), (256, 1), (256, 4)],
+)
+def test_fused_qk_norm_rope_misaligned_qkv(head_dim, offset_elems):
+    raw = torch.randn(
+        2 * 6 * head_dim + offset_elems, dtype=torch.bfloat16, device="cuda"
+    )
+    qkv = raw[offset_elems:].view(2, 6 * head_dim)
+    pos = torch.arange(2, dtype=torch.int32, device="cuda")
+    q_w = torch.ones(head_dim, dtype=torch.bfloat16, device="cuda")
+    k_w = torch.ones(head_dim, dtype=torch.bfloat16, device="cuda")
+
+    with pytest.raises(RuntimeError, match="aligned"):
+        _run_fused_qk_norm_rope_case(qkv, head_dim, q_w, k_w, pos)
+    # CUDA context must remain healthy after rejecting misaligned input.
+    torch.testing.assert_close(
+        (q_w + 1).cpu(), torch.full((head_dim,), 2.0, dtype=torch.bfloat16)
+    )
+
+
+@pytest.mark.skipif(not _is_cuda, reason="Skipping CUDA/ROCm only tests.")
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+def test_fused_qk_norm_rope_aligned_offset_view(head_dim):
+    offset_elems = head_dim // 32
+    raw = torch.randn(
+        2 * 6 * head_dim + offset_elems, dtype=torch.bfloat16, device="cuda"
+    )
+    qkv = raw[offset_elems:].view(2, 6 * head_dim)
+    pos = torch.arange(2, dtype=torch.int32, device="cuda")
+    q_w = torch.ones(head_dim, dtype=torch.bfloat16, device="cuda")
+    k_w = torch.ones(head_dim, dtype=torch.bfloat16, device="cuda")
+
+    _run_fused_qk_norm_rope_case(qkv, head_dim, q_w, k_w, pos)
+    torch.cuda.synchronize()

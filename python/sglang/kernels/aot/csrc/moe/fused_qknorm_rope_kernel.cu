@@ -27,6 +27,7 @@
 #include <torch/cuda.h>
 
 #include <cmath>
+#include <cstdint>
 
 #define CHECK_TYPE(x, st) \
   TORCH_CHECK(x.scalar_type() == st, #x " dtype is ", x.scalar_type(), ", while ", st, " is expected")
@@ -289,6 +290,9 @@ void launchFusedQKNormRope(
   dim3 blockDim(blockSize);
   // Head dimensions should be a multiple of 64
   // Add more cases as needed
+  if (gridSize <= 0) {
+    return;
+  }
   switch (head_dim) {
     case 64:
       DISPATCH_INTERLEAVE(interleave, INTERLEAVE, {
@@ -353,6 +357,7 @@ void launchFusedQKNormRope(
     default:
       TORCH_CHECK(false, "Unsupported head dimension for fusedQKNormRope: ", head_dim);
   }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }  // namespace tensorrt_llm::kernels
 
@@ -403,6 +408,22 @@ void fused_qk_norm_rope(
   int64_t total_heads = num_heads_q + num_heads_k + num_heads_v;
   TORCH_CHECK(
       qkv.size(1) == total_heads * head_dim, "QKV tensor size must match total number of heads and head dimension");
+  TORCH_CHECK(
+      head_dim == 64 || head_dim == 128 || head_dim == 256,
+      "Unsupported head dimension for fusedQKNormRope: ",
+      head_dim);
+
+  if (num_tokens == 0 || (num_heads_q + num_heads_k) == 0) {
+    return;
+  }
+
+  size_t const alignment = static_cast<size_t>(head_dim / 32) * sizeof(__nv_bfloat16);
+  TORCH_CHECK(
+      reinterpret_cast<uintptr_t>(qkv.data_ptr()) % alignment == 0,
+      "qkv data pointer must be ",
+      alignment,
+      "-byte aligned for head_dim=",
+      head_dim);
 
   auto stream = at::cuda::getCurrentCUDAStream(qkv.get_device());
 
