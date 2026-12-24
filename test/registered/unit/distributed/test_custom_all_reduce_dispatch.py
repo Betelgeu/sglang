@@ -1,4 +1,4 @@
-"""Unit tests for custom all-reduce dispatch on ROCm (no GPU, no server)."""
+"""Custom all-reduce dispatch and graph input registration policy (CPU only)."""
 
 import os
 import unittest
@@ -11,9 +11,66 @@ import sglang.srt.distributed.device_communicators.custom_all_reduce as car
 import sglang.srt.distributed.device_communicators.custom_all_reduce_v2 as car_v2
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.custom_all_reduce_utils import make_cpu_custom_all_reduce_v2
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class TestCustomAllReduceV2Capture(CustomTestCase):
+    def test_failed_capture_does_not_register_stale_inputs_on_copy_in(self):
+        """Neither an aborted capture nor failed IPC registration may leak rows."""
+        x = torch.zeros(16)
+        for failure in ("capture", "registration"):
+            with (
+                self.subTest(failure=failure),
+                patch.object(
+                    torch.cuda, "is_current_stream_capturing", return_value=False
+                ),
+                patch.object(car_v2, "is_vmm_pointer", return_value=False),
+            ):
+                comm = make_cpu_custom_all_reduce_v2()
+                comm._ipc_manager.batch_get_handles.side_effect = RuntimeError(
+                    "registration"
+                )
+                with self.assertRaisesRegex(RuntimeError, failure), comm.capture():
+                    comm._allocate_graph_row(x, x.nbytes)
+                    if failure == "capture":
+                        raise RuntimeError("capture")
+
+                self.assertFalse(comm._pending_graph_inputs)
+                self.assertFalse(comm._in_capture)
+                comm.enable_register_for_capturing = False
+                with (
+                    patch.object(
+                        comm, "_register_graph_inputs", side_effect=AssertionError
+                    ),
+                    comm.capture(),
+                ):
+                    self.assertFalse(comm._zero_copy_inputs())
+                self.assertEqual(comm._num_registered_rows, 0)
+
+    def test_copy_in_preserves_the_registration_capability(self):
+        """Opting back in must never override a platform restriction."""
+        for memory_saver in (False, True):
+            with (
+                self.subTest(memory_saver=memory_saver),
+                envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.override(memory_saver),
+                patch.object(
+                    torch.cuda, "is_current_stream_capturing", return_value=False
+                ),
+            ):
+                comm = make_cpu_custom_all_reduce_v2()
+                self.assertEqual(comm.enable_register_for_capturing, not memory_saver)
+                self.assertFalse(comm._zero_copy_inputs())
+                with comm.capture():
+                    self.assertEqual(comm._zero_copy_inputs(), not memory_saver)
+                    comm.enable_register_for_capturing = False
+                    self.assertFalse(comm._zero_copy_inputs())
+                    self.assertEqual(comm._supports_graph_inputs, not memory_saver)
+                    comm.enable_register_for_capturing = True
+                    self.assertEqual(comm._zero_copy_inputs(), not memory_saver)
+                self.assertFalse(comm._zero_copy_inputs())
 
 
 class TestRocmCustomAllReduceDispatch(CustomTestCase):

@@ -354,6 +354,7 @@ class CustomAllReduceV2:
         max_push_blocks: Optional[int] = None,
         ring_simple_buffer_size: Optional[int] = None,
         hier_ring_simple_buffer_size: int = HIER_RING_SIMPLE_BUFFER_SIZE,
+        enable_register_for_capturing: bool = True,
     ) -> None:
         """
         :param max_size: direction-agnostic memory cap. Each workspace is
@@ -381,6 +382,9 @@ class CustomAllReduceV2:
                                  all-reduce (``hier_ring_simple``, where the
                                  tuned config enables it and the group is
                                  made of partition pairs): two chunk-sized slices.
+        :param enable_register_for_capturing: register graph input pointers
+                                  where supported. Disable to reuse the symmetric
+                                  workspace across repeated graph captures.
 
         ``SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PULL_SIZE_KB`` /
         ``SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PUSH_SIZE_KB`` take the highest
@@ -492,6 +496,7 @@ class CustomAllReduceV2:
         is_multinode = not all(in_the_same_node_as(group, source_rank=0))
         tms_cudagraph = envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
         self._supports_graph_inputs = not (tms_cudagraph or is_multinode or _is_hip)
+        self.enable_register_for_capturing = enable_register_for_capturing
         # device-side pointer table: one row of world_size pointers per
         # graph-captured all-reduce input
         self._peer_ptr_table: torch.Tensor = torch.zeros(
@@ -662,9 +667,19 @@ class CustomAllReduceV2:
             eager=uncap(self.config.eager),
         )
 
+    @property
+    def enable_register_for_capturing(self) -> bool:
+        """Whether capture may register graph-owned inputs directly."""
+        return self._register_for_capturing
+
+    @enable_register_for_capturing.setter
+    def enable_register_for_capturing(self, enabled: bool) -> None:
+        # Resolve the capability at assignment time, outside the collective hot path.
+        self._register_for_capturing = self._supports_graph_inputs and enabled
+
     def _zero_copy_inputs(self) -> bool:
         """Inside capture(), on a group whose graph inputs are registered by pointer."""
-        return self._in_capture and self._supports_graph_inputs
+        return self._in_capture and self._register_for_capturing
 
     def _can_use_graph(self) -> bool:
         return (
@@ -937,16 +952,17 @@ class CustomAllReduceV2:
         self._in_capture = True
         try:
             yield
+            if self._pending_graph_inputs:
+                assert not torch.cuda.is_current_stream_capturing(), (
+                    "Cannot register graph inputs while capturing CUDA graph"
+                )
+                self._register_graph_inputs()
         finally:
             self._in_capture = False
-        assert not torch.cuda.is_current_stream_capturing(), (
-            "Cannot register graph inputs while capturing CUDA graph"
-        )
-        self._register_graph_inputs()
+            # A failed capture or registration must not leave pointers for the next graph.
+            self._pending_graph_inputs.clear()
 
     def _register_graph_inputs(self) -> None:
-        if not self._pending_graph_inputs:
-            return
         first_ptr = self._pending_graph_inputs[0][0]
         if is_vmm_pointer(first_ptr):
             # calls back into get_graph_capture_bases / register_peer_mapped_inputs
@@ -994,7 +1010,6 @@ class CustomAllReduceV2:
         # the rows must be visible before any (PDL-chained) graph replay
         torch.cuda.synchronize()
         self._num_registered_rows += count
-        self._pending_graph_inputs.clear()
 
     # ------------------------------------------------------------------
     # Teardown
