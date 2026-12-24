@@ -23,22 +23,22 @@ from unittest.mock import create_autospec, patch
 import torch
 import torch.distributed as dist
 
-from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, fork_ranks, maybe_stub_sgl_kernel
-
-maybe_stub_sgl_kernel()
-
-from sglang.srt.managers.io_struct import (  # noqa: E402
+from sglang.srt.distributed import parallel_state
+from sglang.srt.distributed.device_communicators import custom_all_reduce_v2 as car_v2
+from sglang.srt.managers.io_struct import (
     RpcReqInput,
     RpcReqOutput,
     msgpack_decode,
     msgpack_encode,
 )
-from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
-from sglang.srt.model_executor.model_runner import ModelRunner  # noqa: E402
-from sglang.srt.plugins import GENERAL_PLUGINS_GROUP, load_plugins  # noqa: E402
-from sglang.srt.plugins.hook_registry import HookRegistry  # noqa: E402
-from sglang.srt.runtime_context import get_parallel  # noqa: E402
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.plugins import GENERAL_PLUGINS_GROUP, load_plugins
+from sglang.srt.plugins.hook_registry import HookRegistry
+from sglang.srt.runtime_context import get_parallel
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.custom_all_reduce_utils import make_cpu_custom_all_reduce_v2
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
@@ -208,6 +208,74 @@ def _recapture_shapes(rank: int, directory: str) -> None:
 
 
 class TestForwardHotReloadPlugin(CustomTestCase):
+    def test_v2_nested_copy_in_restores_each_policy_after_failure(self):
+        """A failed nested recapture must restore each communicator's original flag."""
+        tp = make_cpu_custom_all_reduce_v2()
+        staged = make_cpu_custom_all_reduce_v2()
+        staged.enable_register_for_capturing = False
+        groups = {
+            "tp": lambda: SimpleNamespace(ca_comm=tp),
+            "staged": lambda: SimpleNamespace(ca_comm=staged),
+        }
+        with _plugin_loaded(), patch.object(parallel_state, "_groups", groups):
+            from sglang_forward_hot_reload import custom_allreduce as ar
+
+            os.environ.pop(ar.REGISTERED_OPT_IN, None)
+            self.assertEqual(ar.capture_mode(), "copy_in")
+            with self.assertRaisesRegex(RuntimeError, "abort"), ar.copy_in():
+                with ar.copy_in():
+                    self.assertFalse(tp.enable_register_for_capturing)
+                    self.assertFalse(staged.enable_register_for_capturing)
+                self.assertFalse(tp.enable_register_for_capturing)
+                self.assertFalse(staged.enable_register_for_capturing)
+                raise RuntimeError("abort")
+            self.assertTrue(tp.enable_register_for_capturing)
+            self.assertFalse(staged.enable_register_for_capturing)
+
+    def test_v2_prefill_preflight_and_decode_recapture(self):
+        """A recaptured pull must not reserve a graph row or register peer pointers."""
+        comm = make_cpu_custom_all_reduce_v2()
+        comm.forced_algo = car_v2.AllReduceAlgo.ONE_SHOT_PULL
+        group = SimpleNamespace(ca_comm=comm)
+        runner = SimpleNamespace(
+            is_draft_worker=False,
+            eager_runner=None,
+            prefill_cuda_graph_runner=SimpleNamespace(
+                prefill_backend_name="full", layer_model=torch.nn.Identity()
+            ),
+        )
+
+        pending_rows = []
+
+        def capture():
+            with (
+                comm.capture(),
+                patch.object(
+                    torch.cuda, "is_current_stream_capturing", return_value=True
+                ),
+            ):
+                comm.custom_all_reduce(torch.zeros(16))
+                pending_rows.append(len(comm._pending_graph_inputs))
+
+        with (
+            _plugin_loaded(),
+            patch.object(parallel_state, "_groups", {"tp": lambda: group}),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+            patch.object(car_v2, "custom_all_reduce"),
+        ):
+            from sglang_forward_hot_reload import custom_allreduce, forward_hot_reload
+
+            os.environ.pop(custom_allreduce.REGISTERED_OPT_IN, None)
+            self.assertEqual(
+                forward_hot_reload.validate_prefill_backend(runner), "full"
+            )
+            runner.prefill_cuda_graph_runner = None
+            runner.recapture_decode_cuda_graph = capture
+            forward_hot_reload._recapture(runner)
+            self.assertEqual(pending_rows, [0])
+            self.assertEqual(comm._num_registered_rows, 0)
+            self.assertTrue(comm.enable_register_for_capturing)
+
     def _run_on_two_ranks(self, body) -> None:
         with TemporaryDirectory() as directory, _plugin_loaded():
             (Path(directory) / "candidate.py").write_text(CANDIDATE)

@@ -30,10 +30,16 @@ def _check_registered_capture() -> None:
     if custom_allreduce.capture_mode() == "registered":
         # Every recapture's new buffer addresses would be registered as IPC
         # handles that the other ranks keep mapped, so each fresh pool leaks.
+        unsupported = custom_allreduce.unsupported_communicator()
+        reason = (
+            f"{unsupported} does not support copy-in capture. "
+            "Launch with --disable-custom-all-reduce"
+            if unsupported is not None
+            else f"unset {custom_allreduce.REGISTERED_OPT_IN} to allow copy-in capture"
+        )
         raise RuntimeError(
-            "prefill graph recapture can start a fresh graph pool, which leaks "
-            "under custom all-reduce's registered capture; unset "
-            f"{custom_allreduce.REGISTERED_OPT_IN}"
+            "prefill graph recapture can leak IPC mappings under custom all-reduce's "
+            f"registered capture. {reason}"
         )
 
 
