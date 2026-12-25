@@ -217,10 +217,14 @@ def _deadline(seconds):
 
 
 def _slot(runner) -> ForwardSlot:
-    slot = getattr(runner, "forward_hot_reload_slot", None)
-    if slot is None:
-        slot = runner.forward_hot_reload_slot = ForwardSlot(runner.model)
-    return slot
+    if "forward_hot_reload_slot" not in vars(runner):
+        runner.forward_hot_reload_slot = ForwardSlot(runner.model)
+    return runner.forward_hot_reload_slot
+
+
+def _has_decode_graph(runner) -> bool:
+    graph = runner.decode_cuda_graph_runner
+    return graph is not None and graph is not runner.eager_runner
 
 
 def _has_prefill_graph(runner) -> bool:
@@ -261,7 +265,7 @@ def _prefill_token_counts(prefill_tokens):
 
 
 def _recapture(
-    runner, *, prefill_backend=None, decode_bs=None, prefill_tokens=None
+    runner, *, decode_graphs, prefill_backend=None, decode_bs=None, prefill_tokens=None
 ) -> None:
     if prefill_backend is None and _has_prefill_graph(runner):
         raise NotImplementedError(
@@ -271,8 +275,12 @@ def _recapture(
     with custom_allreduce.copy_in(), _decode_batch_sizes(decode_bs):
         if prefill_backend is not None:
             with _prefill_token_counts(prefill_tokens):
-                recapture_prefill_and_decode(runner, expected_backend=prefill_backend)
-        else:
+                recapture_prefill_and_decode(
+                    runner,
+                    expected_backend=prefill_backend,
+                    decode_graphs=decode_graphs,
+                )
+        elif decode_graphs:
             runner.recapture_decode_cuda_graph()
 
 
@@ -372,7 +380,7 @@ def _cpu_backend(scheduler) -> str:
     return dist.get_backend(scheduler.tp_group.cpu_group)
 
 
-def _preflight(scheduler, runner, slot, *, prefill_graphs=False):
+def _preflight(scheduler, runner, slot, *, prefill_graphs=False, expected_mode=None):
     if not _enabled():
         raise RuntimeError(
             "set SGLANG_FORWARD_HOT_RELOAD=1 in the engine's environment"
@@ -388,6 +396,17 @@ def _preflight(scheduler, runner, slot, *, prefill_graphs=False):
         raise RuntimeError(
             f"forward hot reload needs a Gloo TP CPU group, not {backend}"
         )
+    mode = scheduler.disaggregation_mode.value
+    if expected_mode is not None and mode != expected_mode:
+        raise RuntimeError(f"expected {expected_mode} worker, got {mode}")
+    if mode == "decode":
+        from sglang.srt.managers.scheduler_components.request_list import ListKind
+
+        if prefill_graphs:
+            raise RuntimeError("a decode worker cannot use prefill_graphs=True")
+        # is_fully_idle exempts requests held for a weight update during retract.
+        if scheduler.request_lists().get(ListKind.PD_HELD):
+            raise RuntimeError(BUSY_REFUSAL)
     if _has_prefill_graph(runner):
         if not prefill_graphs:
             raise RuntimeError(
@@ -463,12 +482,15 @@ def _swap(
     if prefill_tokens is _SLOT_SHAPES:
         prefill_tokens = slot.prefill_tokens
     capture_s = None
+    # A failed capture can leave the runner unset. Rollback needs the same phases.
+    decode_graphs = _has_decode_graph(runner)
 
     def recapture(*, batch_sizes, token_counts):
         nonlocal capture_s
         started = time.perf_counter()
         _recapture(
             runner,
+            decode_graphs=decode_graphs,
             prefill_backend=slot.prefill_backend if prefill_graphs else None,
             decode_bs=batch_sizes,
             prefill_tokens=token_counts,
@@ -540,6 +562,7 @@ def hot_reload_forward(
     prefill_graphs=False,
     eager_fallback: bool = False,
     build_timeout_s: float | None = None,
+    expected_mode: str | None = None,
 ) -> str:
     if prefill_graphs and eager_fallback:
         # The fallback runs the original outer forward, which reaches the
@@ -553,7 +576,13 @@ def hot_reload_forward(
         )
 
     def preflight():
-        active = _preflight(scheduler, runner, slot, prefill_graphs=prefill_graphs)
+        active = _preflight(
+            scheduler,
+            runner,
+            slot,
+            prefill_graphs=prefill_graphs,
+            expected_mode=expected_mode,
+        )
         if active == ORIGINAL:
             # The engine has served on its original state and is about to leave
             # it: this is the state a later restore must find again.
@@ -625,6 +654,7 @@ def hot_reload_forward(
         status_dir,
         {
             "active": sha256,
+            "disaggregation_mode": scheduler.disaggregation_mode.value,
             "capture_s": capture_s,
             "prefill_backend": slot.prefill_backend if prefill_graphs else None,
             "prefill_tokens": _captured_prefill_tokens(runner),
@@ -635,13 +665,17 @@ def hot_reload_forward(
     )
 
 
-def restore_forward(scheduler, *, status_dir=None) -> str:
+def restore_forward(scheduler, *, status_dir=None, expected_mode=None) -> str:
     runner = scheduler.tp_worker.model_runner
     slot = _slot(runner)
     _all_ranks(
         scheduler,
         lambda: _preflight(
-            scheduler, runner, slot, prefill_graphs=_has_prefill_graph(runner)
+            scheduler,
+            runner,
+            slot,
+            prefill_graphs=_has_prefill_graph(runner),
+            expected_mode=expected_mode,
         ),
     )
     capture_s = calls = custom_ar_capture = None
@@ -683,6 +717,7 @@ def restore_forward(scheduler, *, status_dir=None) -> str:
         status_dir,
         {
             "active": ORIGINAL,
+            "disaggregation_mode": scheduler.disaggregation_mode.value,
             "capture_s": capture_s,
             "prefill_tokens": _captured_prefill_tokens(runner),
             "decode_bs": _captured_decode_bs(runner),
@@ -727,6 +762,8 @@ def set_recapture_shapes(
                 "restore the original forward before changing the recapture shapes"
             )
         if decode_bs is not None and slot.launch_decode_bs is None:
+            if not _has_decode_graph(runner):
+                raise RuntimeError("the engine captures no decode graphs")
             slot.launch_decode_bs = sorted(_graph_config().decode.bs)
         _some_of(name="decode_bs", sizes=decode_bs, launch=slot.launch_decode_bs)
         if prefill_tokens is not None:

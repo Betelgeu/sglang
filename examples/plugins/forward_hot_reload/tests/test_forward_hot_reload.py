@@ -123,6 +123,7 @@ class Runner:
         self.model = torch.nn.Linear(1, 1, bias=False)
         self.model.weight.data.fill_(3)
         self.eager_runner = object()
+        self.decode_cuda_graph_runner = object()
         self.prefill_cuda_graph_runner = None
         self.fail_once = False
         self.stall_s = 0
@@ -166,13 +167,15 @@ class PrefillRunner(Runner):
         self.recapture_decode_cuda_graph()
 
 
-def _recapture_prefill(runner, *, expected_backend):
+def _recapture_prefill(runner, *, expected_backend, decode_graphs):
+    assert decode_graphs
     runner.recapture_prefill_and_decode()
 
 
 def engine(runner_cls=Runner):
     runner = runner_cls()
     scheduler = types.SimpleNamespace(
+        disaggregation_mode=types.SimpleNamespace(value="null"),
         tp_group=types.SimpleNamespace(cpu_group=dist.group.WORLD),
         tp_worker=types.SimpleNamespace(model_runner=runner),
         flush_cache=lambda: True,
@@ -636,7 +639,7 @@ class TestForwardHotReload(unittest.TestCase):
             recapture_decode_cuda_graph=lambda: events.append("recapture"),
         )
         with patch.object(fhr.custom_allreduce, "copy_in", copy_in):
-            fhr._recapture(runner)
+            fhr._recapture(runner, decode_graphs=True)
         self.assertEqual(events, ["copy-in", "recapture", "registered again"])
 
         events.clear()
@@ -645,10 +648,12 @@ class TestForwardHotReload(unittest.TestCase):
             patch.object(
                 fhr,
                 "recapture_prefill_and_decode",
-                lambda runner, expected_backend: events.append(expected_backend),
+                lambda runner, expected_backend, decode_graphs: events.append(
+                    expected_backend
+                ),
             ),
         ):
-            fhr._recapture(runner, prefill_backend="breakable")
+            fhr._recapture(runner, prefill_backend="breakable", decode_graphs=True)
         self.assertEqual(events, ["copy-in", "breakable", "registered again"])
 
     def test_recapture_shapes_apply_only_during_the_capture(self):
@@ -665,7 +670,7 @@ class TestForwardHotReload(unittest.TestCase):
             patch.object(
                 fhr,
                 "recapture_prefill_and_decode",
-                lambda runner, expected_backend: seen.append(
+                lambda runner, expected_backend, decode_graphs: seen.append(
                     (list(config.prefill.bs), list(config.decode.bs))
                 ),
             ),
@@ -673,6 +678,7 @@ class TestForwardHotReload(unittest.TestCase):
             fhr._recapture(
                 runner,
                 prefill_backend="breakable",
+                decode_graphs=True,
                 decode_bs=[1, 8],
                 prefill_tokens=[128],
             )

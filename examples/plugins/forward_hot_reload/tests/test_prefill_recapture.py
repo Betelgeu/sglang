@@ -82,7 +82,9 @@ def _recapture(runner, backend, *, collect=False):
             else patch("sglang_forward_hot_reload.prefill_recapture.gc.collect")
         ),
     ):
-        p.recapture_prefill_and_decode(runner, expected_backend=backend)
+        p.recapture_prefill_and_decode(
+            runner, expected_backend=backend, decode_graphs=True
+        )
 
 
 @contextlib.contextmanager

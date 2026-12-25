@@ -22,6 +22,7 @@ from sglang_forward_hot_reload import forward_hot_reload as fhr
 from sglang_forward_hot_reload.__main__ import main
 from sglang_forward_hot_reload.server_bridge import _bridge, _on_global_state
 
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import RpcReqOutput, msgpack_decode, msgpack_encode
 
 
@@ -272,7 +273,7 @@ def test_paused_preflight_still_refuses_active_work_and_retained_kv():
         request_lists=lambda: {ListKind.WAITING: [waiting]},
         request_receiver=SimpleNamespace(has_pending=lambda: False),
         uocr_runtime=None,
-        disaggregation_mode=None,
+        disaggregation_mode=DisaggregationMode.NULL,
         enable_hierarchical_cache=False,
         enable_lmcache=False,
         enable_unified_cache_external_linker=False,

@@ -29,6 +29,7 @@ from sglang.test.test_utils import CustomTestCase, fork_ranks, maybe_stub_sgl_ke
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.managers.io_struct import (  # noqa: E402
     RpcReqInput,
     RpcReqOutput,
@@ -39,6 +40,7 @@ from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.managers.scheduler_components.pause_state import (  # noqa: E402
     PauseState,
 )
+from sglang.srt.managers.scheduler_components.request_list import ListKind  # noqa: E402
 from sglang.srt.model_executor.model_runner import ModelRunner  # noqa: E402
 from sglang.srt.plugins import GENERAL_PLUGINS_GROUP, load_plugins  # noqa: E402
 from sglang.srt.plugins.hook_registry import HookRegistry  # noqa: E402
@@ -120,10 +122,12 @@ def _scheduler(graph: _DecodeGraph, tp_group):
     runner = create_autospec(ModelRunner, instance=True)
     runner.model = graph.model
     runner.eager_runner = None
+    runner.decode_cuda_graph_runner = graph
     runner.prefill_cuda_graph_runner = None
     runner.decode_cuda_graph_capture_bs = []
     runner.recapture_decode_cuda_graph.side_effect = graph.capture
     scheduler = create_autospec(Scheduler, instance=True)
+    scheduler.disaggregation_mode = DisaggregationMode.NULL
     scheduler.tp_group = tp_group
     scheduler.tp_worker = SimpleNamespace(model_runner=runner)
     scheduler.pause_state = PauseState()
@@ -188,6 +192,46 @@ def _reload_and_restore(rank: int, directory: str) -> None:
         out = _rpc(scheduler, "plugin_restore_forward")
         assert out.success, out.message
         assert graph.replay() == 6
+
+
+def _pd_roles(rank: int, directory: str) -> None:
+    candidate = _candidate(directory)
+    with _tp_rank(rank=rank, directory=directory) as (scheduler, graph):
+        runner = scheduler.tp_worker.model_runner
+        scheduler.disaggregation_mode = DisaggregationMode.PREFILL
+        runner.decode_cuda_graph_runner = None
+        out = _rpc(
+            scheduler, "plugin_forward_hot_reload", expected_mode="decode", **candidate
+        )
+        assert not out.success and "expected decode worker" in out.message, out.message
+        assert graph.model(X).item() == 6
+        out = _rpc(
+            scheduler,
+            "plugin_forward_hot_reload",
+            expected_mode="prefill",
+            status_dir=directory,
+            **candidate,
+        )
+        assert out.success, out.message
+        report = Path(directory) / f"rank-{rank}.json"
+        assert json.loads(report.read_text())["disaggregation_mode"] == "prefill"
+        assert graph.model(X).item() == 7 and graph.replay() == 6
+        out = _rpc(scheduler, "plugin_restore_forward")
+        assert out.success and graph.model(X).item() == 6, out.message
+
+        scheduler.disaggregation_mode = DisaggregationMode.DECODE
+        runner.decode_cuda_graph_runner = graph
+        scheduler.pause_state.pause()
+        scheduler.request_lists.return_value = {ListKind.PD_HELD: [X]} if rank else {}
+        out = _rpc(scheduler, "plugin_forward_hot_reload", **candidate)
+        assert not out.success and "serving requests" in out.message, out.message
+        assert graph.replay() == 6
+        scheduler.request_lists.return_value = {}
+        out = _rpc(scheduler, "plugin_forward_hot_reload", **candidate)
+        assert out.success and graph.replay() == 7, out.message
+        out = _rpc(scheduler, "plugin_restore_forward", status_dir=directory)
+        assert out.success and graph.replay() == 6, out.message
+        assert json.loads(report.read_text())["disaggregation_mode"] == "decode"
 
 
 def _refused_reloads(rank: int, directory: str) -> None:
@@ -290,6 +334,10 @@ class TestForwardHotReloadPlugin(CustomTestCase):
         """A file that does not match its pinned hash, or a capture rejected on one
         rank, leaves every rank on the original forward and able to reload again."""
         self._run_on_two_ranks(_refused_reloads)
+
+    def test_pd_roles_and_one_rank_holding_a_retracted_request(self):
+        """Only decode rebinds the replay, and a held request vetoes both ranks."""
+        self._run_on_two_ranks(_pd_roles)
 
     def test_recapture_shapes_rpc_recaptures_the_original_on_every_rank(self):
         """plugin_set_recapture_shapes reaches the plugin through

@@ -69,7 +69,9 @@ def _collected_unfrozen():
             gc.freeze()
 
 
-def recapture_prefill_and_decode(runner, *, expected_backend: str) -> None:
+def recapture_prefill_and_decode(
+    runner, *, expected_backend: str, decode_graphs: bool
+) -> None:
     """Recapture using upstream APIs; caller owns TP consensus, the checks of
     validate_prefill_backend() and rollback.
 
@@ -85,16 +87,17 @@ def recapture_prefill_and_decode(runner, *, expected_backend: str) -> None:
             f"prefill backend changed: {old_backend!r} != {expected_backend!r}"
         )
 
-    from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
-        release_decode_cuda_graph,
-    )
-
     torch.cuda.synchronize()
-    release_decode_cuda_graph(
-        decode_runner=runner.decode_cuda_graph_runner,
-        eager_runner=eager,
-    )
-    runner.decode_cuda_graph_runner = None
+    if decode_graphs:
+        from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+            release_decode_cuda_graph,
+        )
+
+        release_decode_cuda_graph(
+            decode_runner=runner.decode_cuda_graph_runner,
+            eager_runner=eager,
+        )
+        runner.decode_cuda_graph_runner = None
     if old_prefill is not None and old_prefill is not eager:
         old_prefill.backend.cleanup()
     runner.prefill_cuda_graph_runner = None
@@ -108,5 +111,6 @@ def recapture_prefill_and_decode(runner, *, expected_backend: str) -> None:
             raise RuntimeError(
                 f"prefill graph was not restored as {expected_backend!r}"
             )
-        runner.recapture_decode_cuda_graph()
+        if decode_graphs:
+            runner.recapture_decode_cuda_graph()
         torch.cuda.synchronize()

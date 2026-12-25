@@ -4,7 +4,7 @@ Only control RPCs for trusted, local kernel-evaluation jobs are intercepted.
 Normal scheduler RPCs are forwarded without modification. The engine process,
 model weights, and KV allocators remain alive while decode graphs are recaptured.
 
-All three helpers take an Engine or a local HotReloadClient.
+The helpers take an Engine or a local HotReloadClient per server.
 """
 
 from __future__ import annotations
@@ -20,6 +20,10 @@ from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from threading import TIMEOUT_MAX
+
+from .pd_coordinator import PDReloadError as PDReloadError
+from .pd_coordinator import hot_reload_pd as hot_reload_pd
+from .pd_coordinator import restore_pd as restore_pd
 
 ENABLE_ENV = "SGLANG_FORWARD_HOT_RELOAD"
 SOCKET_ENV = "SGLANG_FORWARD_HOT_RELOAD_SOCKET"
@@ -180,7 +184,7 @@ def pause_retract(engine_or_url, *, admin_api_key=None):
         resume()
 
 
-def _call(engine, method: str, **kwargs) -> dict:
+def _call(engine, method: str, *, expected_mode=None, **kwargs) -> dict:
     """Call the plugin control RPC and collect the result written by rank 0.
 
     The rank-local result file is necessary because Engine.collective_rpc()
@@ -190,6 +194,8 @@ def _call(engine, method: str, **kwargs) -> dict:
     A refusal while serving, from a preflight that changes nothing, is retried
     for up to BUSY_WAIT_S: a request that has just returned counts as running.
     """
+    if expected_mode is not None:
+        kwargs["expected_mode"] = expected_mode
     deadline = time.monotonic() + BUSY_WAIT_S
     delay = 0.05
     while True:
@@ -213,6 +219,7 @@ def hot_reload_forward(
     prefill_graphs: bool = False,
     eager_fallback: bool = False,
     build_timeout_s: float | None = None,
+    expected_mode: str | None = None,
 ) -> dict:
     """Activate a trusted candidate on an idle engine.
 
@@ -241,16 +248,17 @@ def hot_reload_forward(
         prefill_graphs=prefill_graphs,
         eager_fallback=eager_fallback,
         build_timeout_s=build_timeout_s,
+        expected_mode=expected_mode,
     )
 
 
-def restore_forward(engine) -> dict:
+def restore_forward(engine, *, expected_mode: str | None = None) -> dict:
     """Restore original forward and recapture its graphs.
 
     Calls the candidate module's ``teardown()`` first when it defines one. The
     result's ``calls`` holds each rank's calls of the candidate while it served.
     """
-    return _call(engine, "plugin_restore_forward")
+    return _call(engine, "plugin_restore_forward", expected_mode=expected_mode)
 
 
 def set_recapture_shapes(

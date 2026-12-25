@@ -8,8 +8,10 @@ from . import (
     DEFAULT_TIMEOUT_S,
     HotReloadClient,
     hot_reload_forward,
+    hot_reload_pd,
     pause_retract,
     restore_forward,
+    restore_pd,
     set_recapture_shapes,
 )
 
@@ -22,13 +24,28 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m sglang_forward_hot_reload")
     commands = parser.add_subparsers(required=True)
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--socket", required=True)
     common.add_argument(
         "--timeout-s",
         type=float,
         default=DEFAULT_TIMEOUT_S,
         help="Unix socket I/O timeout in seconds (default: %(default)s)",
     )
+    pd = argparse.ArgumentParser(add_help=False, parents=[common])
+    pd.add_argument("--pause-retract", action="store_true")
+    for role in ("prefill", "decode"):
+        pd.add_argument(f"--{role}-socket", required=True)
+        pd.add_argument(f"--{role}-url")
+        pd.add_argument(f"--{role}-admin-api-key")
+    pd_reload = commands.add_parser("pd-reload", parents=[pd])
+    pd_reload.set_defaults(action=hot_reload_pd)
+    pd_reload.add_argument("candidate_path")
+    pd_reload.add_argument("--sha256")
+    pd_reload.add_argument(
+        "--prefill-graphs", dest="prefill_side_prefill_graphs", action="store_true"
+    )
+    commands.add_parser("pd-restore", parents=[pd]).set_defaults(action=restore_pd)
+
+    common.add_argument("--socket", required=True)
     common.add_argument(
         "--pause-retract",
         metavar="HTTP_BASE_URL",
@@ -52,12 +69,18 @@ def main(argv=None):
 
     args = vars(parser.parse_args(argv))
     action = args.pop("action")
-    url = args.pop("pause_retract")
-    key = args.pop("admin_api_key")
+    timeout = args.pop("timeout_s")
     try:
-        client = HotReloadClient.from_socket(
-            args.pop("socket"), timeout_s=args.pop("timeout_s")
-        )
+        if action in (hot_reload_pd, restore_pd):
+            for role in ("prefill", "decode"):
+                args[role] = HotReloadClient.from_socket(
+                    args.pop(f"{role}_socket"), timeout_s=timeout
+                )
+            print(json.dumps(action(**args)))
+            return
+        client = HotReloadClient.from_socket(args.pop("socket"), timeout_s=timeout)
+        url = args.pop("pause_retract")
+        key = args.pop("admin_api_key")
         with pause_retract(url, admin_api_key=key) if url else nullcontext():
             print(json.dumps(action(client, **args)))
     except (

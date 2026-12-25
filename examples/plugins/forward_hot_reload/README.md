@@ -98,6 +98,43 @@ Use this only when you own the pause. Retracted requests resume on the new
 forward and rebuild their KV. Active batches, in-flight steps and queued
 requests holding KV still block a swap.
 
+### Disaggregated prefill and decode
+
+On a single worker use the same `reload` and `restore` commands. The report
+includes `disaggregation_mode` and `decode_bs` (empty without decode graphs).
+Prefill skips absent decode graphs. Use `--prefill-graphs` on prefill only
+when FULL or BREAKABLE graphs are active. Decode rejects that flag.
+
+For **1P1D**, start each server with its own private socket and drain traffic
+at the router. Start from the original forward on both sides.
+
+```bash
+python -m sglang_forward_hot_reload pd-reload candidate.py \
+    --prefill-socket "$p" --decode-socket "$d" --pause-retract \
+    --prefill-url http://127.0.0.1:30000 --decode-url http://127.0.0.1:30001
+python -m sglang_forward_hot_reload pd-restore --prefill-socket "$p" --decode-socket "$d"
+```
+
+Both commands take optional `--pause-retract` and per-side URLs and admin keys
+(`--prefill-admin-api-key`, `--decode-admin-api-key`). Both pauses must succeed
+before either swap. Resume runs in reverse order, including on failure. A live
+prefill chunk or any PD queue, including held decode requests, still blocks
+the operation. Resume and drain before retrying.
+
+In Python, `hot_reload_pd(prefill, decode, candidate_path, sha256=None)` and
+`restore_pd(prefill, decode)` take an Engine or HotReloadClient per side.
+For `pause_retract=True`, supply `prefill_url` and `decode_url` for socket clients.
+Use `prefill_side_prefill_graphs=True` (CLI `--prefill-graphs`) for prefill capture.
+The coordinator checks each role and pins one digest for both loads. If decode
+fails it attempts to restore prefill to **original** and reports the outcome.
+This is not atomic. After a lost RPC reply or failed rollback, verify both
+workers before routing traffic again.
+
+Across hosts, forward private Unix sockets with SSH (`ssh -N -L local.sock:/remote/admin.sock host`)
+and tunnel any loopback admin URLs separately. Keep sockets in private
+directories and share the same absolute candidate path and `TMPDIR` across
+the controller and both workers for rank reports. Never expose reload over HTTP.
+
 ## Safety and limitations
 
 - Opt-in only (`SGLANG_FORWARD_HOT_RELOAD=1`). **Never** expose this as an unauthenticated public HTTP endpoint.
@@ -126,11 +163,14 @@ requests holding KV still block a swap.
 python -m pytest examples/plugins/forward_hot_reload/tests/test_plugin.py -v
 # Requires SGLang, CPU only:
 python -m pytest examples/plugins/forward_hot_reload/tests/test_server_bridge.py -v
+python -m pytest examples/plugins/forward_hot_reload/tests/test_pd_disagg.py -v
 python -m pytest examples/plugins/forward_hot_reload/tests/test_forward_hot_reload.py -v
 python -m pytest examples/plugins/forward_hot_reload/tests/test_process_state_guard.py -v
 python -m pytest examples/plugins/forward_hot_reload/tests/test_custom_allreduce.py -v
 # Requires a working SGLang environment and GPU:
 python -m pytest examples/plugins/forward_hot_reload/tests/test_e2e.py -v -s
+# Two GPUs and the Mooncake transfer engine for TCP KV handoff:
+SGLANG_FORWARD_HOT_RELOAD_TEST_PD=1 python -m pytest examples/plugins/forward_hot_reload/tests/test_e2e_pd.py -v -s
 # Another model and engine settings (prefill must stay eager), and more repeated swaps:
 SGLANG_FORWARD_HOT_RELOAD_TEST_MODEL=deepseek-ai/DeepSeek-V4.1-Flash \
 SGLANG_FORWARD_HOT_RELOAD_TEST_SERVER_ARGS='["--tp", "2", "--cuda-graph-backend-prefill", "disabled"]' \
